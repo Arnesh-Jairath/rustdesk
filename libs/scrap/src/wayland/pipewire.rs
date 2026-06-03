@@ -55,6 +55,11 @@ struct PipewireDisplayOffsetCache {
 // KDE Plasma may not provide position info
 static HAS_POSITION_ATTR: AtomicBool = AtomicBool::new(false);
 static IS_SERVER_RUNNING: AtomicU8 = AtomicU8::new(0); // 0: uninitialized, 1:true, 2: false
+// Set inside handle_response when the portal returns response code 1 (user
+// cancelled). Used by callers (e.g. wayland.rs check_init's retry wrapper) to
+// distinguish a user-dismissed dialog from a stale-session failure - so we
+// don't re-prompt a user who just said no.
+static USER_CANCELLED_LAST_REQUEST: AtomicBool = AtomicBool::new(false);
 
 impl PipewireDisplayOffsetCache {
     fn displays_to_key(displays: &Arc<Displays>) -> String {
@@ -77,6 +82,39 @@ pub fn close_session() {
 #[inline]
 pub fn is_rdp_session_hold() -> bool {
     RDP_SESSION_INFO.lock().unwrap().is_some()
+}
+
+// Returns true (and clears the flag) if the last portal request was dismissed by
+// the user. Callers should NOT auto-retry in that case.
+pub fn take_user_cancelled() -> bool {
+    USER_CANCELLED_LAST_REQUEST.swap(false, Ordering::SeqCst)
+}
+
+// Drain any pending DBus messages on the cached portal session connection so the
+// org.freedesktop.portal.Session.Closed match callback has a chance to run, then
+// return whether the session was invalidated (and drop it if so). Because the
+// session connection is not actively serviced after request_remote_desktop
+// returns, a Closed signal stays queued in the socket buffer until the next
+// reconnect calls this helper - which is exactly when we need to know.
+pub fn poll_session_liveness() -> bool {
+    let mut rdp = RDP_SESSION_INFO.lock().unwrap();
+    let invalidated = if let Some(rdp_info) = rdp.as_ref() {
+        for _ in 0..10 {
+            match rdp_info.conn.process(Duration::from_millis(0)) {
+                Ok(true) => continue,
+                _ => break,
+            }
+        }
+        rdp_info.invalidated.load(Ordering::SeqCst)
+    } else {
+        false
+    };
+    if invalidated {
+        *rdp = None;
+        clear_wayland_displays_cache();
+        HAS_POSITION_ATTR.store(false, Ordering::SeqCst);
+    }
+    invalidated
 }
 
 pub fn try_close_session() {
@@ -102,6 +140,11 @@ pub struct RdpSessionInfo {
     pub session: dbus::Path<'static>,
     pub is_support_restore_token: bool,
     pub resolution: Arc<Mutex<Option<(usize, usize)>>>,
+    // Set by the org.freedesktop.portal.Session.Closed signal handler when the
+    // portal tears the session down externally (e.g. KDE power management on
+    // display idle-off). Per-session so a stale signal from a previous
+    // connection cannot invalidate a freshly-requested one.
+    pub invalidated: Arc<AtomicBool>,
 }
 #[derive(Debug, Clone, Copy)]
 pub struct PwStreamInfo {
@@ -490,6 +533,7 @@ where
             0 => {}
             1 => {
                 warn!("DBus response: User cancelled interaction.");
+                USER_CANCELLED_LAST_REQUEST.store(true, Ordering::SeqCst);
                 failure_out.store(true, Ordering::SeqCst);
                 return true;
             }
@@ -503,6 +547,34 @@ where
             warn!("Error requesting screen capture via dbus: {}", err);
             failure_out.store(true, Ordering::SeqCst);
         }
+        true
+    })
+}
+
+// Register an org.freedesktop.portal.Session.Closed match on `conn` for the
+// given session path. The callback flips the per-session `invalidated` flag so
+// that the next call to poll_session_liveness drops the stale session and the
+// following get_capturables performs a fresh portal request.
+//
+// The closure body type is `()` deliberately: `impl ReadAll for ()` in dbus 0.9
+// (src/arg/msgarg.rs) returns Ok(()) without touching the message iterator, so
+// the closure fires regardless of whether the portal emits the spec'd `a{sv}
+// details` payload or no payload at all (older portals). We don't need the
+// payload - just the fact that the signal arrived.
+fn subscribe_session_closed(
+    conn: &SyncConnection,
+    session_path: dbus::Path<'static>,
+    invalidated: Arc<AtomicBool>,
+) -> Result<dbus::channel::Token, dbus::Error> {
+    let mut m = MatchRule::new();
+    m.path = Some(session_path);
+    m.msg_type = Some(MessageType::Signal);
+    m.sender = Some("org.freedesktop.portal.Desktop".into());
+    m.interface = Some("org.freedesktop.portal.Session".into());
+    m.member = Some("Closed".into());
+    conn.add_match(m, move |_: (), _, _| {
+        warn!("Portal Session.Closed received; marking session for re-request.");
+        invalidated.store(true, Ordering::SeqCst);
         true
     })
 }
@@ -621,6 +693,9 @@ pub fn request_remote_desktop(
             INIT = true;
         }
     }
+    // Reset before the request so a stale flag from a prior request cannot
+    // short-circuit the retry logic in callers.
+    USER_CANCELLED_LAST_REQUEST.store(false, Ordering::SeqCst);
     let conn = SyncConnection::new_session()?;
     let portal = get_portal(&conn);
     let mut args: PropMap = HashMap::new();
@@ -944,6 +1019,13 @@ pub fn get_capturables() -> Result<Vec<PipeWireCapturable>, Box<dyn Error>> {
         let (conn, fd, streams, session, is_support_restore_token) = request_remote_desktop(false)?;
         let conn = Arc::new(conn);
 
+        let invalidated = Arc::new(AtomicBool::new(false));
+        if let Err(err) = subscribe_session_closed(&conn, session.clone(), invalidated.clone()) {
+            // Non-fatal: the session is usable, we just lose the proactive
+            // teardown signal. The polling/retry path in wayland.rs still catches it.
+            warn!("Failed to subscribe to portal Session.Closed: {}", err);
+        }
+
         let rdp_info = RdpSessionInfo {
             conn,
             streams,
@@ -951,6 +1033,7 @@ pub fn get_capturables() -> Result<Vec<PipeWireCapturable>, Box<dyn Error>> {
             session,
             is_support_restore_token,
             resolution: Arc::new(Mutex::new(None)),
+            invalidated,
         };
         *rdp_connection = Some(rdp_info);
     }

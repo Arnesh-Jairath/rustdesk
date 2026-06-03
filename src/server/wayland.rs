@@ -134,7 +134,71 @@ pub(super) fn is_inited() -> Option<Message> {
 }
 
 pub(super) async fn check_init() -> ResultType<()> {
+    // Try once, and on failure force a clean session reset and retry once. This
+    // catches the rare case where the portal Session was torn down externally
+    // but the Session.Closed signal was missed by poll_session_liveness (e.g.
+    // the message hadn't arrived yet when we drained). The inner failure path
+    // already calls close_session(); the explicit call here is idempotent and
+    // also covers paths that error before reaching the capturer loop (e.g. a
+    // transient failure in fill_displays).
+    const MAX_RETRIES: u32 = 1;
+    let mut attempt: u32 = 0;
+    loop {
+        match check_init_once().await {
+            Ok(()) => {
+                // Drop any stale flag so it can't poison a later check_init call.
+                scrap::wayland::pipewire::take_user_cancelled();
+                return Ok(());
+            }
+            Err(e) => {
+                // Always consume the flag on Err exit (whether we retry or not)
+                // so it cannot persist across check_init calls. Returning early
+                // here when it was set also avoids re-prompting a user who just
+                // dismissed the portal dialog 500ms ago.
+                let user_cancelled = scrap::wayland::pipewire::take_user_cancelled();
+                if user_cancelled || attempt >= MAX_RETRIES {
+                    return Err(e);
+                }
+                attempt += 1;
+                log::warn!(
+                    "wayland_diag: check_init attempt {} failed ({}); resetting session and retrying.",
+                    attempt,
+                    e
+                );
+                scrap::wayland::pipewire::close_session();
+                hbb_common::sleep(0.5).await;
+            }
+        }
+    }
+}
+
+async fn check_init_once() -> ResultType<()> {
     if !is_x11() {
+        // Recover from external Wayland portal Session.Closed (e.g. KDE power
+        // management closing the session on display idle-off). The drain inside
+        // poll_session_liveness lets the Closed signal handler fire on the stale
+        // session's connection; if it has, we purge the cached capturer state so
+        // that the Display::all() call below re-requests a fresh portal session
+        // instead of building capturers around a dead PipeWire fd. Only clear
+        // CAP_DISPLAY_INFO when no other captures are active, mirroring the
+        // safety check at video_service.rs:551 - cloned CapturerPtr values held
+        // by a concurrent capture would become dangling otherwise. In the rare
+        // concurrent-capture case, the natural decrement_active_display_count
+        // -> clear() teardown path will tidy up once the other connection ends.
+        if scrap::wayland::pipewire::poll_session_liveness() {
+            log::warn!(
+                "wayland_diag: portal session was closed externally; resetting capture state."
+            );
+            if *ACTIVE_DISPLAY_COUNT.read().unwrap() == 0 {
+                let mut write_lock = CAP_DISPLAY_INFO.write().unwrap();
+                clear_locked(&mut write_lock);
+            } else {
+                log::warn!(
+                    "wayland_diag: skipping CAP_DISPLAY_INFO clear; {} active capture(s) still hold pointers.",
+                    *ACTIVE_DISPLAY_COUNT.read().unwrap()
+                );
+            }
+        }
         if CAP_DISPLAY_INFO.read().unwrap().is_empty() {
             if crate::input_service::wayland_use_uinput() {
                 if let Some((minx, maxx, miny, maxy)) =
@@ -195,12 +259,24 @@ pub(super) async fn check_init() -> ResultType<()> {
                     num_cpus::get()
                 );
 
-                // Create individual CapDisplayInfo for each display with its own capturer
+                // Create individual CapDisplayInfo for each display with its own capturer.
+                // If any capturer fails (e.g. against a stale PipeWire fd whose Closed
+                // signal we missed), free anything partially allocated, reset the
+                // duplicate-init guard, and drop the cached portal session so the next
+                // attempt performs a clean re-request instead of looping on the same
+                // dead state.
+                let mut init_err: Option<anyhow::Error> = None;
                 for (idx, display) in all.into_iter().enumerate() {
-                    let capturer =
-                        Box::into_raw(Box::new(Capturer::new(display).with_context(|| {
-                            format!("Failed to create capturer for display {}", idx)
-                        })?));
+                    let capturer = match Capturer::new(display) {
+                        Ok(c) => Box::into_raw(Box::new(c)),
+                        Err(e) => {
+                            init_err = Some(
+                                anyhow::anyhow!(e)
+                                    .context(format!("Failed to create capturer for display {}", idx)),
+                            );
+                            break;
+                        }
+                    };
                     let capturer = CapturerPtr(capturer);
 
                     let cap_display_info = Box::into_raw(Box::new(CapDisplayInfo {
@@ -213,6 +289,12 @@ pub(super) async fn check_init() -> ResultType<()> {
                     }));
 
                     lock.insert(idx, cap_display_info as u64);
+                }
+                if let Some(err) = init_err {
+                    clear_locked(&mut lock);
+                    drop(lock);
+                    scrap::wayland::pipewire::close_session();
+                    return Err(err);
                 }
             }
         }
@@ -247,22 +329,26 @@ pub(super) fn get_primary() -> ResultType<usize> {
     }
 }
 
-pub fn clear() {
-    if is_x11() {
-        return;
-    }
-    let mut write_lock = CAP_DISPLAY_INFO.write().unwrap();
-    for (_, addr) in write_lock.iter() {
+// Free all cached capturers and reset the duplicate-init guard. The caller must
+// already hold the CAP_DISPLAY_INFO write lock.
+fn clear_locked(lock: &mut std::sync::RwLockWriteGuard<'_, HashMap<usize, u64>>) {
+    for (_, addr) in lock.iter() {
         let cap_display_info: *mut CapDisplayInfo = *addr as _;
         unsafe {
             let _box_capturer = Box::from_raw((*cap_display_info).capturer.0);
             let _box_cap_display_info = Box::from_raw(cap_display_info);
         }
     }
-    write_lock.clear();
-
-    // Reset PipeWire initialization flag to allow recreation on next init
+    lock.clear();
     *PIPEWIRE_INITIALIZED.write().unwrap() = false;
+}
+
+pub fn clear() {
+    if is_x11() {
+        return;
+    }
+    let mut write_lock = CAP_DISPLAY_INFO.write().unwrap();
+    clear_locked(&mut write_lock);
 }
 
 pub(super) fn get_capturer_for_display(
